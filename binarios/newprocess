@@ -1,0 +1,222 @@
+#!/usr/bin/env bash
+
+set -u
+
+export LC_ALL=C
+
+INTERVAL="${NEWPROCESS_INTERVAL:-1}"
+SHOW_ENDED="${NEWPROCESS_SHOW_ENDED:-1}"
+TRUNCATE_CMD="${NEWPROCESS_TRUNCATE_CMD:-0}"
+IGNORE_RE="${NEWPROCESS_IGNORE_RE-(^|[[:space:]])diff([[:space:]]|$)|kworker}"
+
+RED='\033[1;31m'
+GREEN='\033[1;32m'
+YELLOW='\033[1;33m'
+CYAN='\033[1;36m'
+DIM='\033[2m'
+RESET='\033[0m'
+
+detect_cols() {
+    COLS=$(tput cols 2>/dev/null || echo 120)
+}
+detect_cols
+
+usage() {
+    cat <<'EOF'
+Usage: newprocess
+
+Optional variables:
+  NEWPROCESS_INTERVAL=0.2     Seconds between snapshots. Default: 1
+  NEWPROCESS_SHOW_ENDED=0     Do not show terminated processes. Default: 1
+  NEWPROCESS_TRUNCATE_CMD=1   Truncate CMD to terminal width. Default: 0
+  NEWPROCESS_IGNORE_RE=''     Command regex to ignore. Default: diff|kworker
+
+Note: this script uses ps-based polling. It cannot guarantee detection of
+processes that start and exit between two snapshots.
+EOF
+}
+
+if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
+    usage
+    exit 0
+fi
+
+make_tmp() {
+    mktemp "${TMPDIR:-/tmp}/newprocess.XXXXXX"
+}
+
+snapshot() {
+    local raw has_lstart status
+
+    raw=$(make_tmp) || return 1
+    if ps -ww -eo pid=,ppid=,user=,lstart=,command= >"$raw" 2>/dev/null; then
+        has_lstart=1
+    elif ps -ww -eo pid=,ppid=,user=,command= >"$raw" 2>/dev/null; then
+        has_lstart=0
+    else
+        rm -f "$raw"
+        return 1
+    fi
+
+    awk -v self="$$" -v ignore_re="$IGNORE_RE" -v has_lstart="$has_lstart" '
+        {
+            pid = $1
+            ppid = $2
+            user = $3
+
+            if (has_lstart == 1) {
+                start = $4 " " $5 " " $6 " " $7 " " $8
+                cmd_start = 9
+                key = pid "|" start
+            } else {
+                start = ""
+                cmd_start = 4
+                key = pid
+            }
+
+            cmd = ""
+            for (i = cmd_start; i <= NF; i++) {
+                cmd = (cmd == "" ? $i : cmd " " $i)
+            }
+
+            if (pid == self) next
+            if (ppid == self) next
+            if (cmd ~ /(^|\/)ps[[:space:]].*-eo[[:space:]]/) next
+            if (ignore_re != "" && cmd ~ ignore_re) next
+
+            display = "PID=" pid "\tPPID=" ppid "\tUSER=" user "\tCMD=" cmd
+
+            printf "%s\t%s\n", key, display
+        }
+    ' "$raw" | sort
+    status=$?
+    rm -f "$raw"
+    return "$status"
+}
+
+snapshot_keys() {
+    cut -f1 "$1" | sort
+}
+
+print_matches() {
+    awk '
+        NR == FNR {
+            wanted[$1] = 1
+            next
+        }
+        ($1 in wanted) {
+            line = $0
+            sub(/^[^\t]+\t/, "", line)
+            print line
+        }
+    ' "$1" "$2"
+}
+
+colorize() {
+    local prefix="$1" prefix_color="$2"
+    awk -v prefix="$prefix" \
+        -v pcol="$prefix_color" \
+        -v reset="$RESET" \
+        -v cyan="$CYAN" \
+        -v red="$RED" \
+        -v green="$GREEN" \
+        -v dim="$DIM" \
+        -v cols="$COLS" \
+        -v truncate_cmd="$TRUNCATE_CMD" '
+    {
+        n = split($0, parts, "\t")
+        out = "  " pcol prefix reset
+        used = 4
+        cmd_field = ""
+        for (i = 1; i <= n; i++) {
+            kv = parts[i]
+            eq = index(kv, "=")
+            if (eq == 0) continue
+            k = substr(kv, 1, eq - 1)
+            v = substr(kv, eq + 1)
+
+            if (k == "CMD") { cmd_field = v; continue }
+
+            if (k == "USER") {
+                col = (v == "root") ? red : green
+                seg = dim k "=" reset col v reset
+            } else if (k == "PID" || k == "PPID") {
+                seg = dim k "=" reset cyan v reset
+            } else {
+                seg = dim k "=" reset v
+            }
+            out = out seg " "
+            used += length(k) + 1 + length(v) + 1
+        }
+
+        if (cmd_field != "") {
+            avail = cols - used - 5
+            if (avail < 20) avail = 20
+            if (truncate_cmd != "0" && length(cmd_field) > avail) {
+                cmd_field = substr(cmd_field, 1, avail - 1) "\xe2\x80\xa6"
+            }
+            out = out dim "CMD=" reset cmd_field
+        }
+        print out
+    }'
+}
+
+old_process=$(make_tmp) || exit 1
+new_process=$(make_tmp) || exit 1
+old_keys=$(make_tmp) || exit 1
+new_keys=$(make_tmp) || exit 1
+started_process=$(make_tmp) || exit 1
+ended_process=$(make_tmp) || exit 1
+
+cleanup() {
+    rm -f "$old_process" "$new_process" "$old_keys" "$new_keys" "$started_process" "$ended_process"
+}
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+trap 'cleanup; exit 129' HUP
+trap detect_cols WINCH
+
+if ! snapshot >"$old_process"; then
+    printf "%bError:%b could not run ps with the expected format.\n" "$RED" "$RESET" >&2
+    exit 1
+fi
+
+printf "%bProcess monitor started.%b Interval: %ss\n" "$GREEN" "$RESET" "$INTERVAL"
+printf "%bWarning:%b cannot guarantee detection of processes that start and exit between snapshots.\n" "$YELLOW" "$RESET"
+
+while true; do
+    sleep "$INTERVAL"
+
+    if ! snapshot >"$new_process"; then
+        printf "%bError:%b failed to read processes; retrying...\n" "$RED" "$RESET" >&2
+        continue
+    fi
+
+    snapshot_keys "$old_process" >"$old_keys"
+    snapshot_keys "$new_process" >"$new_keys"
+
+    comm -13 "$old_keys" "$new_keys" >"$started_process"
+    comm -23 "$old_keys" "$new_keys" >"$ended_process"
+
+    if [ -s "$started_process" ] || { [ "$SHOW_ENDED" != "0" ] && [ -s "$ended_process" ]; }; then
+        printf "\n%bProcess changes:%b %s\n" "$RED" "$RESET" "$(date '+%Y-%m-%d %H:%M:%S')"
+
+        if [ -s "$started_process" ]; then
+            printf "%bStarted:%b\n" "$GREEN" "$RESET"
+            print_matches "$started_process" "$new_process" | colorize "+ " "$GREEN"
+        fi
+
+        if [ "$SHOW_ENDED" != "0" ] && [ -s "$ended_process" ]; then
+            printf "%bEnded:%b\n" "$YELLOW" "$RESET"
+            print_matches "$ended_process" "$old_process" | colorize "- " "$YELLOW"
+        fi
+    fi
+
+    : >"$started_process"
+    : >"$ended_process"
+
+    tmp_process="$old_process"
+    old_process="$new_process"
+    new_process="$tmp_process"
+done

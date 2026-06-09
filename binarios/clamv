@@ -1,0 +1,1156 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_NAME="$(basename "$0")"
+ORIGINAL_PATH="${PATH:-}"
+
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+  C_RESET=$'\033[0m'
+  C_BOLD=$'\033[1m'
+  C_RED=$'\033[31m'
+  C_GREEN=$'\033[32m'
+  C_YELLOW=$'\033[33m'
+  C_BLUE=$'\033[34m'
+  C_MAGENTA=$'\033[35m'
+  C_CYAN=$'\033[36m'
+else
+  C_RESET=""
+  C_BOLD=""
+  C_RED=""
+  C_GREEN=""
+  C_YELLOW=""
+  C_BLUE=""
+  C_MAGENTA=""
+  C_CYAN=""
+fi
+
+MODE="auto"
+UPDATE_MODE="never"
+FORCE_INSTALL=0
+DRY_RUN=0
+USE_DEFAULT_EXCLUDES=1
+QUARANTINE_ENABLED=1
+QUARANTINE_DIR="/quarantine"
+QUARANTINE_DIR_SET=0
+LOG_DIR="/var/log/clamav"
+LOG_DIR_SET=0
+LINUX_FULL_SCAN=0
+SCAN_PID=""
+SCAN_PGID=""
+
+OS_TYPE="unknown"
+OS_NAME="unknown"
+OS_ID=""
+OS_ID_LIKE=""
+CONF_DIR=""
+DB_DIR=""
+
+SCAN_TARGETS=()
+EXCLUDE_DIRS=()
+
+usage() {
+  printf '%b\n' "${C_BOLD}${C_CYAN}ClamAV auto installer and scanner${C_RESET}
+
+${C_BOLD}Usage:${C_RESET}
+  ${C_GREEN}clamv${C_RESET} [options] [target ...]
+
+${C_BOLD}Default behavior:${C_RESET}
+  When run with NO arguments this help is shown.
+  When run with a scan target it detects the operating system, installs ClamAV
+  if missing, adds the ClamAV binary directory to the shell environment when
+  needed, creates/fixes basic configuration, then runs a recursive scan. Use -u
+  to update signatures.
+
+${C_BOLD}Options:${C_RESET}
+  ${C_YELLOW}-h${C_RESET}                       Show this help message.
+  ${C_YELLOW}-p${C_RESET} TARGET                Scan TARGET. Can be used instead of a positional target.
+  ${C_YELLOW}-in${C_RESET}                      Install/configure ClamAV, then exit.
+  ${C_YELLOW}-i${C_RESET}                       Only scan the provided target. Do not install or configure.
+  ${C_YELLOW}--linux${C_RESET}                  Scan all Linux from / with sudo and safe filesystem excludes.
+  ${C_YELLOW}-u${C_RESET}                       Run freshclam to update signatures.
+                           Without a scan target, update only and exit.
+  ${C_YELLOW}--force-install${C_RESET}          Run the installer even when ClamAV is already detected.
+  ${C_YELLOW}-n${C_RESET}                       Do not move infected files; report only.
+  ${C_YELLOW}--no-quarantine${C_RESET}          (alias for -n)
+  ${C_YELLOW}-l${C_RESET}, ${C_YELLOW}--log-dir${C_RESET} DIR      Write scan logs to DIR.
+  ${C_YELLOW}-e${C_RESET} REGEX                 Add a clamscan --exclude-dir regular expression.
+                           Can be repeated.
+  ${C_YELLOW}--no-default-excludes${C_RESET}    Disable built-in pseudo-filesystem excludes.
+  ${C_YELLOW}--dry-run${C_RESET}                Print actions without changing the system.
+
+${C_BOLD}Examples:${C_RESET}
+  ${C_GREEN}clamv${C_RESET}
+  ${C_GREEN}clamv -u${C_RESET}
+  ${C_GREEN}clamv /home${C_RESET}
+  ${C_GREEN}clamv --linux${C_RESET}
+  ${C_GREEN}clamv -u -p /srv/www${C_RESET}
+  ${C_GREEN}clamv -i -n ~/Downloads${C_RESET}
+  ${C_GREEN}clamv -in${C_RESET}
+
+${C_BOLD}Exit codes:${C_RESET}
+  ${C_GREEN}0${C_RESET}  Command completed. Infected files may still have been found; check summary.
+  ${C_YELLOW}2${C_RESET}  Unsupported platform or missing required tool.
+  ${C_RED}>2${C_RESET} clamscan or installer error."
+}
+
+die() {
+  printf '%b\n' "${C_BOLD}${C_RED}ERROR:${C_RESET} $*" >&2
+  exit 2
+}
+
+warn() {
+  printf '%b\n' "${C_BOLD}${C_YELLOW}WARNING:${C_RESET} $*" >&2
+}
+
+info() {
+  printf '%b\n' "${C_BLUE}[*]${C_RESET} $*"
+}
+
+print_cmd() {
+  printf '%q ' "$@"
+  printf '\n'
+}
+
+need_cmd() {
+  command -v "$1" >/dev/null 2>&1
+}
+
+run_cmd() {
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    printf '[dry-run] '
+    print_cmd "$@"
+  else
+    "$@"
+  fi
+}
+
+run_root() {
+  if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+    run_cmd "$@"
+  else
+    need_cmd sudo || die "sudo is required for this action."
+    run_cmd sudo "$@"
+  fi
+}
+
+path_contains() {
+  path_string_contains "${PATH:-}" "$1"
+}
+
+path_string_contains() {
+  local path_list="$1"
+  local dir="$2"
+  case ":$path_list:" in
+    *":$dir:"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+detect_os() {
+  local uname_s
+  uname_s="$(uname -s 2>/dev/null || echo unknown)"
+
+  case "$uname_s" in
+    Linux*) OS_TYPE="linux" ;;
+    Darwin*) OS_TYPE="macos" ;;
+    CYGWIN*|MINGW*|MSYS*) OS_TYPE="windows" ;;
+    *) OS_TYPE="unknown" ;;
+  esac
+
+  OS_NAME="$OS_TYPE"
+  if [[ "$OS_TYPE" == "linux" && -r /etc/os-release ]]; then
+    set +u
+    # shellcheck disable=SC1091
+    . /etc/os-release
+    set -u
+    OS_ID="${ID:-}"
+    OS_ID_LIKE="${ID_LIKE:-}"
+    OS_NAME="${PRETTY_NAME:-Linux}"
+  elif [[ "$OS_TYPE" == "macos" ]]; then
+    OS_NAME="macOS"
+  elif [[ "$OS_TYPE" == "windows" ]]; then
+    OS_NAME="Windows"
+  fi
+}
+
+brew_prefix() {
+  need_cmd brew || return 1
+  brew --prefix 2>/dev/null || return 1
+}
+
+append_unique() {
+  local value="$1"
+  shift
+  local existing
+  for existing in "$@"; do
+    [[ "$existing" == "$value" ]] && return 1
+  done
+  return 0
+}
+
+known_bin_dirs() {
+  local dirs=()
+  local prefix
+
+  dirs+=("/usr/local/clamav/bin")
+
+  if prefix="$(brew_prefix 2>/dev/null)"; then
+    dirs+=("$prefix/bin")
+  fi
+
+  dirs+=(
+    "/opt/homebrew/bin"
+    "/usr/local/bin"
+    "/opt/local/bin"
+    "/usr/bin"
+    "/bin"
+  )
+
+  local d unique=()
+  for d in "${dirs[@]}"; do
+    append_unique "$d" ${unique[@]+"${unique[@]}"} && unique+=("$d")
+  done
+
+  printf '%s\n' "${unique[@]}"
+}
+
+find_cmd_path() {
+  local name="$1"
+  local hit d
+
+  if hit="$(command -v "$name" 2>/dev/null)"; then
+    printf '%s\n' "$hit"
+    return 0
+  fi
+
+  while IFS= read -r d; do
+    [[ -x "$d/$name" ]] || continue
+    printf '%s\n' "$d/$name"
+    return 0
+  done < <(known_bin_dirs)
+
+  return 1
+}
+
+refresh_clamav_path() {
+  local d
+  while IFS= read -r d; do
+    [[ -d "$d" ]] || continue
+    [[ -x "$d/clamscan" || -x "$d/freshclam" || -x "$d/clamdscan" ]] || continue
+    path_contains "$d" || PATH="$d:$PATH"
+  done < <(known_bin_dirs)
+  export PATH
+}
+
+is_clamav_installed() {
+  refresh_clamav_path
+  find_cmd_path clamscan >/dev/null 2>&1
+}
+
+install_linux() {
+  if is_clamav_installed && [[ "$FORCE_INSTALL" -eq 0 ]]; then
+    info "ClamAV is already installed."
+    return 0
+  fi
+
+  info "Installing ClamAV on $OS_NAME..."
+
+  if need_cmd apt-get; then
+    run_root apt-get update
+    run_root apt-get install -y clamav clamav-daemon
+  elif need_cmd dnf; then
+    run_root dnf install -y clamav clamd clamav-update || run_root dnf install -y clamav
+  elif need_cmd yum; then
+    run_root yum install -y clamav clamd clamav-update || run_root yum install -y clamav
+  elif need_cmd zypper; then
+    run_root zypper --non-interactive install clamav
+  elif need_cmd pacman; then
+    run_root pacman -Sy --noconfirm clamav
+  elif need_cmd apk; then
+    run_root apk add clamav clamav-libunrar || run_root apk add clamav
+  else
+    die "Unsupported Linux package manager. Install ClamAV manually, then rerun this command."
+  fi
+
+  [[ "$DRY_RUN" -eq 1 ]] && return 0
+
+  refresh_clamav_path
+  find_cmd_path clamscan >/dev/null 2>&1 || die "ClamAV install finished, but clamscan was not found."
+}
+
+install_macos() {
+  if is_clamav_installed && [[ "$FORCE_INSTALL" -eq 0 ]]; then
+    info "ClamAV is already installed."
+    return 0
+  fi
+
+  if need_cmd brew; then
+    info "Installing ClamAV with Homebrew..."
+    run_cmd brew install clamav
+  else
+    die "ClamAV is not installed and Homebrew was not found. Install Homebrew or the official package from https://www.clamav.net/downloads, then rerun this command."
+  fi
+
+  [[ "$DRY_RUN" -eq 1 ]] && return 0
+
+  refresh_clamav_path
+  find_cmd_path clamscan >/dev/null 2>&1 || die "ClamAV install finished, but clamscan was not found."
+}
+
+install_windows() {
+  die "Windows was detected. Use clamWinst.ps1 from an elevated PowerShell session for Windows installation."
+}
+
+ensure_installed() {
+  case "$OS_TYPE" in
+    linux) install_linux ;;
+    macos) install_macos ;;
+    windows) install_windows ;;
+    *) die "Unsupported platform: $OS_NAME" ;;
+  esac
+}
+
+first_existing_parent() {
+  local path="$1"
+  local parent
+  parent="$path"
+
+  [[ -d "$parent" ]] || parent="$(dirname "$parent")"
+  while [[ ! -d "$parent" && "$parent" != "/" ]]; do
+    parent="$(dirname "$parent")"
+  done
+
+  printf '%s\n' "$parent"
+}
+
+mkdir_maybe_root() {
+  local dir="$1"
+  local parent
+
+  [[ -d "$dir" ]] && return 0
+
+  parent="$(first_existing_parent "$dir")"
+
+  if [[ "${EUID:-$(id -u)}" -eq 0 || -w "$parent" ]]; then
+    run_cmd mkdir -p "$dir"
+  else
+    run_root mkdir -p "$dir"
+  fi
+}
+
+append_line_maybe_root() {
+  local file="$1"
+  local line="$2"
+  local parent
+  parent="$(first_existing_parent "$file")"
+
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    info "[dry-run] Would append to $file: $line"
+    return 0
+  fi
+
+  if [[ -w "$file" || ( ! -e "$file" && -w "$parent" ) ]]; then
+    printf '%s\n' "$line" >> "$file"
+  else
+    printf '%s\n' "$line" | run_root tee -a "$file" >/dev/null
+  fi
+}
+
+touch_maybe_root() {
+  local file="$1"
+  local parent
+  parent="$(first_existing_parent "$file")"
+
+  if [[ "${EUID:-$(id -u)}" -eq 0 || -w "$file" || ( ! -e "$file" && -w "$parent" ) ]]; then
+    run_cmd touch "$file"
+  else
+    run_root touch "$file"
+  fi
+}
+
+cp_maybe_root() {
+  local src="$1"
+  local dest="$2"
+  local parent
+  parent="$(first_existing_parent "$dest")"
+
+  if [[ "${EUID:-$(id -u)}" -eq 0 || -w "$parent" ]]; then
+    run_cmd cp "$src" "$dest"
+  else
+    run_root cp "$src" "$dest"
+  fi
+}
+
+sed_maybe_root() {
+  local file="$1"
+  shift
+
+  if [[ "${EUID:-$(id -u)}" -eq 0 || -w "$file" ]]; then
+    run_cmd sed -i.bak "$@" "$file"
+  else
+    run_root sed -i.bak "$@" "$file"
+  fi
+}
+
+target_home() {
+  local user home
+  user="${SUDO_USER:-${USER:-}}"
+
+  if [[ -z "$user" || "$user" == "root" ]]; then
+    printf '%s\n' "${HOME:-/root}"
+    return 0
+  fi
+
+  if [[ "$OS_TYPE" == "linux" && "$(command -v getent 2>/dev/null || true)" ]]; then
+    home="$(getent passwd "$user" | awk -F: '{print $6}' || true)"
+    [[ -n "$home" ]] && { printf '%s\n' "$home"; return 0; }
+  fi
+
+  if [[ "$OS_TYPE" == "macos" && "$(command -v dscl 2>/dev/null || true)" ]]; then
+    home="$(dscl . -read "/Users/$user" NFSHomeDirectory 2>/dev/null | awk '{print $2}' || true)"
+    [[ -n "$home" ]] && { printf '%s\n' "$home"; return 0; }
+  fi
+
+  printf '%s\n' "${HOME:-}"
+}
+
+should_persist_path_dir() {
+  case "$1" in
+    /bin|/usr/bin|/sbin|/usr/sbin) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+detected_clamav_bin_dirs() {
+  local dirs=()
+  local cmd path d
+
+  refresh_clamav_path
+  for cmd in clamscan freshclam clamdscan clamd; do
+    path="$(find_cmd_path "$cmd" 2>/dev/null || true)"
+    [[ -n "$path" ]] || continue
+    d="$(dirname "$path")"
+    append_unique "$d" ${dirs[@]+"${dirs[@]}"} && dirs+=("$d")
+  done
+
+  while IFS= read -r d; do
+    [[ -d "$d" ]] || continue
+    [[ -x "$d/clamscan" || -x "$d/freshclam" || -x "$d/clamdscan" ]] || continue
+    append_unique "$d" ${dirs[@]+"${dirs[@]}"} && dirs+=("$d")
+  done < <(known_bin_dirs)
+
+  printf '%s\n' ${dirs[@]+"${dirs[@]}"}
+}
+
+ensure_path() {
+  local home rc d line changed=0
+  local dirs=()
+
+  while IFS= read -r d; do
+    [[ -n "$d" ]] || continue
+    should_persist_path_dir "$d" || continue
+    append_unique "$d" ${dirs[@]+"${dirs[@]}"} && dirs+=("$d")
+  done < <(detected_clamav_bin_dirs)
+
+  if [[ "${#dirs[@]}" -eq 0 ]]; then
+    info "No non-standard ClamAV binary directory needs PATH setup."
+    return 0
+  fi
+
+  home="$(target_home)"
+  [[ -n "$home" && -d "$home" ]] || { warn "Could not determine a writable home directory for PATH setup."; return 0; }
+
+  for d in "${dirs[@]}"; do
+    if path_string_contains "$ORIGINAL_PATH" "$d"; then
+      info "$d is already in the current PATH."
+      continue
+    fi
+
+    path_contains "$d" || PATH="$d:$PATH"
+    export PATH
+
+    line="export PATH=\"$d:\$PATH\""
+    for rc in "$home/.zshrc" "$home/.bashrc"; do
+      if [[ "$DRY_RUN" -eq 1 ]]; then
+        info "[dry-run] Would ensure PATH line in $rc: $line"
+        changed=1
+        continue
+      fi
+
+      [[ -e "$rc" ]] || touch "$rc"
+      if grep -qxF "$line" "$rc"; then
+        continue
+      fi
+      printf '\n%s\n' "$line" >> "$rc"
+      info "Added $d to $rc."
+      changed=1
+    done
+  done
+
+  [[ "$changed" -eq 1 ]] || info "PATH setup is already complete."
+}
+
+possible_conf_dirs() {
+  local dirs=()
+  local prefix
+
+  if [[ "$OS_TYPE" == "macos" ]]; then
+    if prefix="$(brew_prefix 2>/dev/null)"; then
+      dirs+=("$prefix/etc/clamav" "$prefix/etc")
+    fi
+    dirs+=(
+      "/usr/local/clamav/etc"
+      "/opt/homebrew/etc/clamav"
+      "/usr/local/etc/clamav"
+      "/usr/local/etc"
+    )
+  else
+    dirs+=(
+      "/etc/clamav"
+      "/etc"
+      "/usr/local/etc"
+    )
+  fi
+
+  local d unique=()
+  for d in "${dirs[@]}"; do
+    append_unique "$d" ${unique[@]+"${unique[@]}"} && unique+=("$d")
+  done
+
+  printf '%s\n' "${unique[@]}"
+}
+
+default_conf_dir() {
+  local prefix
+
+  if [[ "$OS_TYPE" == "macos" ]]; then
+    if [[ -d /usr/local/clamav ]]; then
+      printf '%s\n' "/usr/local/clamav/etc"
+    elif prefix="$(brew_prefix 2>/dev/null)"; then
+      printf '%s\n' "$prefix/etc/clamav"
+    else
+      printf '%s\n' "/usr/local/etc/clamav"
+    fi
+  else
+    printf '%s\n' "/etc/clamav"
+  fi
+}
+
+detect_conf_dir() {
+  local d
+  while IFS= read -r d; do
+    [[ -f "$d/freshclam.conf" || -f "$d/freshclam.conf.sample" || -f "$d/clamd.conf" || -f "$d/clamd.conf.sample" ]] || continue
+    printf '%s\n' "$d"
+    return 0
+  done < <(possible_conf_dirs)
+
+  default_conf_dir
+}
+
+default_db_dir() {
+  local prefix
+
+  if [[ "$OS_TYPE" == "macos" ]]; then
+    if [[ -d /usr/local/clamav ]]; then
+      printf '%s\n' "/usr/local/clamav/share/clamav"
+    elif prefix="$(brew_prefix 2>/dev/null)"; then
+      printf '%s\n' "$prefix/var/lib/clamav"
+    else
+      printf '%s\n' "/usr/local/var/lib/clamav"
+    fi
+  else
+    printf '%s\n' "/var/lib/clamav"
+  fi
+}
+
+get_db_dir() {
+  local conf_dir="$1"
+  local file dir
+
+  for file in "$conf_dir/freshclam.conf" "$conf_dir/clamd.conf"; do
+    [[ -r "$file" ]] || continue
+    dir="$(awk '$1=="DatabaseDirectory"{print $2}' "$file" | tail -n1)"
+    [[ -n "$dir" ]] && { printf '%s\n' "$dir"; return 0; }
+  done
+
+  default_db_dir
+}
+
+ensure_config_file() {
+  local conf_dir="$1"
+  local name="$2"
+  local file="$conf_dir/$name"
+  local sample="$conf_dir/$name.sample"
+
+  [[ -f "$file" ]] && return 0
+
+  if [[ -f "$sample" ]]; then
+    cp_maybe_root "$sample" "$file"
+  elif [[ "$name" == "freshclam.conf" ]]; then
+    touch_maybe_root "$file"
+  fi
+}
+
+strip_example_line() {
+  local file="$1"
+  [[ -f "$file" ]] || return 0
+  grep -qE '^[[:space:]]*Example([[:space:]]+.*)?$' "$file" 2>/dev/null || return 0
+  sed_maybe_root "$file" -E '/^[[:space:]]*Example([[:space:]]+.*)?$/d' || true
+}
+
+ensure_key_value() {
+  local file="$1"
+  local key="$2"
+  local val="$3"
+  local current=""
+
+  [[ -f "$file" ]] || return 0
+
+  current="$(awk -v key="$key" '$1==key {$1=$1; print; found=1} END {if (!found) exit 1}' "$file" 2>/dev/null | tail -n1 || true)"
+  [[ "$current" == "$key $val" ]] && return 0
+
+  if grep -qE "^[[:space:]]*$key[[:space:]]+" "$file"; then
+    sed_maybe_root "$file" -E "s|^[[:space:]]*$key[[:space:]]+.*$|$key $val|g"
+  else
+    append_line_maybe_root "$file" "$key $val"
+  fi
+}
+
+ensure_clamav_user_linux() {
+  [[ "$OS_TYPE" == "linux" ]] || return 0
+
+  if id clamav >/dev/null 2>&1; then
+    return 0
+  fi
+
+  info "Creating system user/group clamav..."
+  if need_cmd groupadd && need_cmd useradd; then
+    run_root groupadd -f clamav
+    run_root useradd --system --no-create-home --shell /usr/sbin/nologin --gid clamav clamav 2>/dev/null || true
+  elif need_cmd adduser && need_cmd addgroup; then
+    run_root addgroup --system clamav 2>/dev/null || true
+    run_root adduser --system --no-create-home --disabled-login --ingroup clamav clamav 2>/dev/null || true
+  else
+    warn "Could not create clamav user automatically. Continuing with package defaults."
+  fi
+}
+
+prepare_db_dir() {
+  local db_dir="$1"
+  mkdir_maybe_root "$db_dir"
+
+  [[ -w "$db_dir" ]] && return 0
+
+  if [[ "$OS_TYPE" == "linux" ]] && id clamav >/dev/null 2>&1; then
+    run_root chown -R clamav:clamav "$db_dir" 2>/dev/null || true
+  elif [[ "$OS_TYPE" == "macos" && "$db_dir" == /usr/local/clamav/* ]]; then
+    run_root chown -R 82:82 "$db_dir" 2>/dev/null || true
+    run_root chmod 775 "$db_dir" 2>/dev/null || true
+  fi
+}
+
+setup_configs() {
+  CONF_DIR="$(detect_conf_dir)"
+  info "Using ClamAV config directory: $CONF_DIR"
+  mkdir_maybe_root "$CONF_DIR"
+
+  ensure_config_file "$CONF_DIR" "freshclam.conf"
+  ensure_config_file "$CONF_DIR" "clamd.conf"
+
+  strip_example_line "$CONF_DIR/freshclam.conf"
+  strip_example_line "$CONF_DIR/clamd.conf"
+
+  DB_DIR="$(get_db_dir "$CONF_DIR")"
+  ensure_key_value "$CONF_DIR/freshclam.conf" "DatabaseDirectory" "$DB_DIR"
+  ensure_key_value "$CONF_DIR/freshclam.conf" "DatabaseMirror" "database.clamav.net"
+
+  if [[ -f "$CONF_DIR/clamd.conf" ]]; then
+    ensure_key_value "$CONF_DIR/clamd.conf" "DatabaseDirectory" "$DB_DIR"
+  fi
+
+  if [[ "$OS_TYPE" == "linux" ]]; then
+    ensure_clamav_user_linux
+    if id clamav >/dev/null 2>&1; then
+      ensure_key_value "$CONF_DIR/freshclam.conf" "DatabaseOwner" "clamav"
+      [[ -f "$CONF_DIR/clamd.conf" ]] && ensure_key_value "$CONF_DIR/clamd.conf" "User" "clamav"
+    fi
+  fi
+
+  prepare_db_dir "$DB_DIR"
+}
+
+database_exists_in_dir() {
+  local dir="$1"
+  local count=0 file
+
+  [[ -d "$dir" ]] || return 1
+  for file in main.cvd main.cld daily.cvd daily.cld bytecode.cvd bytecode.cld; do
+    [[ -s "$dir/$file" ]] && count=$((count + 1))
+  done
+
+  [[ "$count" -ge 2 ]]
+}
+
+database_exists() {
+  local dirs=()
+  local d prefix
+
+  [[ -n "${DB_DIR:-}" ]] && dirs+=("$DB_DIR")
+  dirs+=("/var/lib/clamav" "/usr/local/share/clamav" "/usr/local/clamav/share/clamav" "/usr/local/var/lib/clamav" "/opt/homebrew/var/lib/clamav")
+  if prefix="$(brew_prefix 2>/dev/null)"; then
+    dirs+=("$prefix/var/lib/clamav")
+  fi
+
+  local unique=()
+  for d in "${dirs[@]}"; do
+    append_unique "$d" ${unique[@]+"${unique[@]}"} && unique+=("$d")
+  done
+
+  for d in "${unique[@]}"; do
+    database_exists_in_dir "$d" && return 0
+  done
+
+  return 1
+}
+
+run_freshclam() {
+  local freshclam cmd_status=0
+
+  refresh_clamav_path
+  freshclam="$(find_cmd_path freshclam 2>/dev/null || true)"
+  if [[ -z "$freshclam" && "$DRY_RUN" -eq 1 ]]; then
+    info "[dry-run] Would run freshclam after installation."
+    return 0
+  fi
+  [[ -n "$freshclam" ]] || die "freshclam was not found."
+
+  setup_configs
+
+  info "Updating ClamAV signatures with freshclam..."
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    info "[dry-run] Would run freshclam."
+    return 0
+  fi
+
+  if [[ "$OS_TYPE" == "macos" && -w "$DB_DIR" ]]; then
+    "$freshclam" --config-file="$CONF_DIR/freshclam.conf" || "$freshclam" --user=root --config-file="$CONF_DIR/freshclam.conf" || cmd_status=$?
+  else
+    run_root "$freshclam" --config-file="$CONF_DIR/freshclam.conf" || cmd_status=$?
+  fi
+
+  if [[ "$cmd_status" -ne 0 ]]; then
+    if database_exists; then
+      warn "freshclam failed, but an existing signature database was found. Continuing."
+      return 0
+    fi
+    return "$cmd_status"
+  fi
+}
+
+default_excludes() {
+  if [[ "$OS_TYPE" == "macos" ]]; then
+    printf '%s\n' '^/System($|/)' '^/Volumes($|/)' '^/dev($|/)'
+  else
+    printf '%s\n' '^/sys($|/)' '^/proc($|/)' '^/dev($|/)' '^/run($|/)'
+  fi
+}
+
+linux_full_scan_excludes() {
+  printf '%s\n' \
+    '^/proc' \
+    '^/sys' \
+    '^/dev' \
+    '^/run' \
+    '^/mnt/backup' \
+    '^/home/.*/\.cache'
+}
+
+stop_scan_process() {
+  local signal="${1:-TERM}"
+
+  [[ -n "${SCAN_PID:-}" ]] || return 0
+  if ! kill -0 "$SCAN_PID" 2>/dev/null; then
+    if need_cmd sudo && sudo kill -0 "$SCAN_PID" 2>/dev/null; then
+      :
+    else
+      return 0
+    fi
+  fi
+
+  if [[ -n "${SCAN_PGID:-}" ]]; then
+    kill "-$signal" -- "-$SCAN_PGID" 2>/dev/null || true
+    if need_cmd sudo; then
+      sudo kill "-$signal" -- "-$SCAN_PGID" 2>/dev/null || true
+    fi
+  else
+    kill "-$signal" "$SCAN_PID" 2>/dev/null || true
+    if need_cmd pkill; then
+      pkill "-$signal" -P "$SCAN_PID" 2>/dev/null || true
+    fi
+    if need_cmd sudo; then
+      sudo kill "-$signal" "$SCAN_PID" 2>/dev/null || true
+      need_cmd pkill && sudo pkill "-$signal" -P "$SCAN_PID" 2>/dev/null || true
+    fi
+  fi
+}
+
+interrupt_scan() {
+  echo
+  warn "Scan interrupted; stopping clamscan..."
+  stop_scan_process TERM
+  sleep 1
+  stop_scan_process KILL
+  exit 130
+}
+
+spinner() {
+  local pid="$1"
+  local spin='-\|/'
+  local i=0
+
+  while kill -0 "$pid" 2>/dev/null; do
+    i=$(((i + 1) % 4))
+    printf '\r%b[+]%b Scan in progress... %b%c%b' "$C_BLUE" "$C_RESET" "$C_YELLOW" "${spin:$i:1}" "$C_RESET"
+    sleep 0.2
+  done
+  printf '\r%b[+]%b %bScan completed.%b           \n' "$C_BLUE" "$C_RESET" "$C_GREEN" "$C_RESET"
+}
+
+read_log_matches() {
+  local pattern="$1"
+  local log="$2"
+
+  if [[ -r "$log" ]]; then
+    grep -E "$pattern" "$log" 2>/dev/null || true
+  elif need_cmd sudo; then
+    sudo grep -E "$pattern" "$log" 2>/dev/null || true
+  fi
+}
+
+list_path() {
+  local path="$1"
+  if [[ -r "$path" ]]; then
+    ls -lah "$path" 2>/dev/null || true
+  elif need_cmd sudo; then
+    sudo ls -lah "$path" 2>/dev/null || true
+  fi
+}
+
+detect_host() {
+  local name=""
+
+  if need_cmd hostname; then
+    name="$(hostname -f 2>/dev/null || hostname 2>/dev/null || true)"
+  elif need_cmd uname; then
+    name="$(uname -n 2>/dev/null || true)"
+  elif [[ -r /etc/hostname ]]; then
+    IFS= read -r name < /etc/hostname || true
+  fi
+
+  printf '%s\n' "${name:-unknown}"
+}
+
+run_scan() {
+  local clamscan ts log host pid status infected_lines infected_count
+  local use_setsid=0
+  local cmd=()
+  local scan_cmd=()
+  local excludes=()
+  local pattern target
+
+  refresh_clamav_path
+  clamscan="$(find_cmd_path clamscan 2>/dev/null || true)"
+  if [[ -z "$clamscan" && "$DRY_RUN" -eq 1 ]]; then
+    clamscan="clamscan"
+  fi
+  [[ -n "$clamscan" ]] || die "clamscan was not found."
+
+  [[ "${#SCAN_TARGETS[@]}" -gt 0 ]] || die "No scan target provided. Example: clamv -i ~/Downloads"
+
+  if [[ "$USE_DEFAULT_EXCLUDES" -eq 1 && "$LINUX_FULL_SCAN" -eq 0 ]]; then
+    while IFS= read -r pattern; do
+      [[ -n "$pattern" ]] && excludes+=("$pattern")
+    done < <(default_excludes)
+  fi
+  if [[ "$LINUX_FULL_SCAN" -eq 1 ]]; then
+    while IFS= read -r pattern; do
+      [[ -n "$pattern" ]] && excludes+=("$pattern")
+    done < <(linux_full_scan_excludes)
+  fi
+  excludes+=(${EXCLUDE_DIRS[@]+"${EXCLUDE_DIRS[@]}"})
+
+  mkdir_maybe_root "$LOG_DIR"
+  [[ "$QUARANTINE_ENABLED" -eq 0 ]] || mkdir_maybe_root "$QUARANTINE_DIR"
+
+  ts="$(date -u +%Y%m%dT%H%M%SZ)"
+  log="$LOG_DIR/manual_scan_${ts}.log"
+  host="$(detect_host)"
+
+  printf '%b\n' "${C_BOLD}${C_CYAN}======================================================${C_RESET}"
+  printf '%b\n' "${C_BOLD}${C_CYAN}ClamAV Incident Response Scan${C_RESET}"
+  printf '%b\n' "${C_BOLD}Host:${C_RESET} ${C_GREEN}$host${C_RESET}"
+  printf '%b\n' "${C_BOLD}Time (UTC):${C_RESET} $(date -u)"
+  echo
+  printf '%b\n' "${C_BOLD}Log directory:${C_RESET} ${C_CYAN}$LOG_DIR${C_RESET}"
+  printf '%b\n' "${C_BOLD}Current log file:${C_RESET} ${C_CYAN}$log${C_RESET}"
+  if [[ "$QUARANTINE_ENABLED" -eq 1 ]]; then
+    printf '%b\n' "${C_BOLD}Quarantine directory:${C_RESET} ${C_CYAN}$QUARANTINE_DIR${C_RESET}"
+  else
+    printf '%b\n' "${C_BOLD}Quarantine:${C_RESET} ${C_YELLOW}disabled${C_RESET}"
+  fi
+  printf '%b\n' "${C_BOLD}Scan target(s):${C_RESET} ${C_GREEN}${SCAN_TARGETS[*]}${C_RESET}"
+  if [[ "${#excludes[@]}" -gt 0 ]]; then
+    printf '%b\n' "${C_BOLD}Excluded path regex:${C_RESET}"
+    for pattern in "${excludes[@]}"; do
+      printf '%b\n' "  ${C_YELLOW}$pattern${C_RESET}"
+    done
+  else
+    printf '%b\n' "${C_BOLD}Excluded path regex:${C_RESET} ${C_YELLOW}none${C_RESET}"
+  fi
+  printf '%b\n' "${C_BOLD}${C_CYAN}======================================================${C_RESET}"
+  echo
+
+  info "Existing ClamAV scan logs:"
+  list_path "$LOG_DIR" | grep 'manual_scan_' || printf '%b\n' "${C_YELLOW}No previous scan logs found.${C_RESET}"
+  echo
+
+  cmd=("$clamscan" -r --infected)
+  for pattern in ${excludes[@]+"${excludes[@]}"}; do
+    cmd+=("--exclude-dir=$pattern")
+  done
+  if [[ "$QUARANTINE_ENABLED" -eq 1 ]]; then
+    cmd+=("--move=$QUARANTINE_DIR")
+  fi
+  cmd+=("--log=$log")
+  for target in "${SCAN_TARGETS[@]}"; do
+    cmd+=("$target")
+  done
+
+  info "Starting scan..."
+  info "This may take a while..."
+  echo
+
+  local needs_sudo=0
+  if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
+    [[ "$LINUX_FULL_SCAN" -eq 0 ]] || needs_sudo=1
+    [[ -w "$LOG_DIR" ]] || needs_sudo=1
+    if [[ "$QUARANTINE_ENABLED" -eq 1 ]]; then
+      [[ -w "$QUARANTINE_DIR" ]] || needs_sudo=1
+    fi
+    for target in "${SCAN_TARGETS[@]}"; do
+      [[ -r "$target" ]] || { needs_sudo=1; break; }
+    done
+  fi
+
+  scan_cmd=("${cmd[@]}")
+  if [[ "${EUID:-$(id -u)}" -ne 0 && "$needs_sudo" -eq 1 ]]; then
+    need_cmd sudo || die "sudo is required for the scan."
+    scan_cmd=(sudo "${cmd[@]}")
+  fi
+
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    printf '[dry-run] '
+    print_cmd "${scan_cmd[@]}"
+    return 0
+  fi
+
+  trap interrupt_scan INT TERM
+
+  if [[ "${scan_cmd[0]}" == "sudo" ]]; then
+    if [[ "$LINUX_FULL_SCAN" -eq 1 ]]; then
+      info "${C_YELLOW}Linux full scan needs root access. Using sudo.${C_RESET}"
+    else
+      info "${C_YELLOW}Elevation needed (log dir, quarantine, or unreadable target). Using sudo.${C_RESET}"
+    fi
+    sudo -v || die "sudo authentication failed."
+  fi
+
+  if [[ "${scan_cmd[0]}" != "sudo" ]] && need_cmd setsid; then
+    setsid "${scan_cmd[@]}" &
+    use_setsid=1
+  else
+    "${scan_cmd[@]}" &
+  fi
+  pid=$!
+  SCAN_PID="$pid"
+  if [[ "$use_setsid" -eq 1 ]]; then
+    SCAN_PGID="$pid"
+  else
+    SCAN_PGID=""
+  fi
+  spinner "$pid"
+  wait "$pid" || status=$?
+  SCAN_PID=""
+  SCAN_PGID=""
+  trap - INT TERM
+  status="${status:-0}"
+
+  echo
+  if [[ "$status" -gt 1 || ( "${scan_cmd[0]}" == "sudo" && "$status" -ne 0 && -z "$(read_log_matches 'Scanned files:|Infected files:|Time:|Data scanned:|Data read:' "$log")" ) ]]; then
+    printf '%b\n' "${C_BOLD}${C_RED}ERROR:${C_RESET} Scan command failed before producing a ClamAV summary. Exit status: $status" >&2
+    return "$status"
+  fi
+
+  printf '%b\n' "${C_BOLD}${C_CYAN}================ IR SUMMARY ================${C_RESET}"
+
+  infected_lines="$(read_log_matches ' FOUND$' "$log")"
+  infected_count="$(printf '%s\n' "$infected_lines" | grep -c ' FOUND$' || true)"
+  if [[ "$infected_count" -gt 0 ]]; then
+    printf '%b\n' "${C_BOLD}Total infected files detected:${C_RESET} ${C_RED}${C_BOLD}$infected_count${C_RESET}"
+  else
+    printf '%b\n' "${C_BOLD}Total infected files detected:${C_RESET} ${C_GREEN}$infected_count${C_RESET}"
+  fi
+  echo
+
+  if [[ "$infected_count" -gt 0 ]]; then
+    printf '%b\n' "${C_BOLD}${C_RED}Infected files:${C_RESET}"
+    printf '%b\n' "${C_RED}$infected_lines${C_RESET}"
+  else
+    printf '%b\n' "${C_GREEN}No infected files detected.${C_RESET}"
+  fi
+
+  if [[ "$QUARANTINE_ENABLED" -eq 1 ]]; then
+    echo
+    printf '%b\n' "${C_BOLD}Quarantine contents:${C_RESET}"
+    list_path "$QUARANTINE_DIR"
+  fi
+
+  echo
+  printf '%b\n' "${C_BOLD}Scan statistics:${C_RESET}"
+  read_log_matches 'Scanned files:|Infected files:|Time:|Data scanned:|Data read:' "$log"
+
+  printf '%b\n' "${C_BOLD}${C_CYAN}============================================${C_RESET}"
+  info "${C_GREEN}IR scan finished.${C_RESET}"
+
+  if [[ "$status" -gt 1 ]]; then
+    return "$status"
+  fi
+  return 0
+}
+
+parse_args() {
+  local opt
+
+  while [[ "$#" -gt 0 ]]; do
+    case "$1" in
+      -h)
+        usage
+        exit 0
+        ;;
+      -p)
+        shift
+        [[ "$#" -gt 0 ]] || die "-p requires a value."
+        SCAN_TARGETS=("$1")
+        ;;
+      -in)
+        MODE="install"
+        ;;
+      -i)
+        MODE="scan"
+        ;;
+      --linux)
+        LINUX_FULL_SCAN=1
+        SCAN_TARGETS=("/")
+        ;;
+      -u)
+        UPDATE_MODE="always"
+        ;;
+      --force-install)
+        FORCE_INSTALL=1
+        ;;
+      -n|--no-quarantine)
+        QUARANTINE_ENABLED=0
+        ;;
+      -l|--log-dir)
+        opt="$1"
+        shift
+        [[ "$#" -gt 0 ]] || die "$opt requires a value."
+        LOG_DIR="$1"
+        LOG_DIR_SET=1
+        ;;
+      -e)
+        shift
+        [[ "$#" -gt 0 ]] || die "-e requires a value."
+        EXCLUDE_DIRS+=("$1")
+        ;;
+      --no-default-excludes)
+        USE_DEFAULT_EXCLUDES=0
+        ;;
+      --dry-run)
+        DRY_RUN=1
+        ;;
+      -*)
+        die "Unknown option: $1. Use -h for help."
+        ;;
+      *)
+        SCAN_TARGETS+=("$1")
+        ;;
+    esac
+    shift || true
+  done
+}
+
+apply_platform_defaults() {
+  local base=""
+  if [[ "$OS_TYPE" == "macos" ]]; then
+    if [[ -d /usr/local && -w /usr/local ]] || [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+      base="/usr/local/var/clamav"
+    else
+      base="${HOME%/}/clamav"
+    fi
+    [[ "$QUARANTINE_DIR_SET" -eq 0 ]] && QUARANTINE_DIR="$base/quarantine"
+    [[ "$LOG_DIR_SET" -eq 0 ]] && LOG_DIR="$base/log"
+  fi
+}
+
+main() {
+  if [[ "$#" -eq 0 ]]; then
+    usage
+    exit 0
+  fi
+  parse_args "$@"
+  if [[ "$MODE" != "install" && "$UPDATE_MODE" != "always" && "${#SCAN_TARGETS[@]}" -eq 0 ]]; then
+    die "No scan target provided. Example: clamv -i ~/Downloads"
+  fi
+  detect_os
+  if [[ "$LINUX_FULL_SCAN" -eq 1 && "$OS_TYPE" != "linux" ]]; then
+    die "--linux full scan is only supported on Linux."
+  fi
+  apply_platform_defaults
+  refresh_clamav_path
+
+  case "$MODE" in
+    scan)
+      if ! is_clamav_installed && [[ "$DRY_RUN" -eq 0 ]]; then
+        die "ClamAV was not found; run clamv -in to install it."
+      fi
+      run_scan
+      ;;
+    install)
+      ensure_installed
+      ensure_path
+      setup_configs
+      if [[ "$UPDATE_MODE" != "never" ]]; then
+        run_freshclam
+      fi
+      info "Install/configuration completed."
+      ;;
+    auto)
+      ensure_installed
+      ensure_path
+      if [[ "$UPDATE_MODE" == "always" ]]; then
+        run_freshclam
+      fi
+      if [[ "${#SCAN_TARGETS[@]}" -eq 0 ]]; then
+        info "Signature update completed."
+        exit 0
+      fi
+      run_scan
+      ;;
+    *)
+      die "Invalid mode: $MODE"
+      ;;
+  esac
+}
+
+main "$@"

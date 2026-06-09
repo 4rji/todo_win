@@ -1,0 +1,5 @@
+sudo apt update
+sudo apt install -y xrdp xorgxrdp dbus-x11
+echo startplasma-x11 > ~/.xsession
+chmod 644 ~/.xsession
+sudo systemctl enable --now xrdp

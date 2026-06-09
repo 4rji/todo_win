@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+
+# Lista de paquetes a instalar
+paquetes=("timeshift" "rsync" "parted")
+
+# Función para verificar si un paquete está instalado (Debian/Ubuntu/Kali)
+paquete_instalado_apt() {
+    dpkg -l "$1" | grep -q '^ii'  
+}
+
+# Función para verificar si un paquete está instalado (CentOS/RHEL)
+paquete_instalado_yum() {
+    yum list installed "$1" &> /dev/null
+}
+
+# Función para verificar si un paquete está instalado (Fedora)
+paquete_instalado_dnf() {
+    dnf list installed "$1" &> /dev/null
+}
+
+# Función para verificar si un paquete está instalado (Arch Linux)
+paquete_instalado_pacman() {
+    pacman -Qi "$1" &> /dev/null
+}
+
+# Detectar el sistema operativo
+if [ -f /etc/os-release ]; then
+    . /etc/os-release
+    OS=$ID
+fi
+
+# Instalar paquetes basados en el sistema operativo
+for paquete in "${paquetes[@]}"; do
+    case $OS in
+        "debian"|"ubuntu"|"kali")
+            if ! paquete_instalado_apt "$paquete"; then
+                echo "Instalando el paquete $paquete..."
+                sudo apt-get install -y "$paquete"
+            fi
+            ;;
+        "centos"|"rhel")
+            if ! paquete_instalado_yum "$paquete"; then
+                echo "Instalando el paquete $paquete..."
+                sudo yum install -y "$paquete"
+            fi
+            ;;
+        "fedora")
+            if ! paquete_instalado_dnf "$paquete"; then
+                echo "Instalando el paquete $paquete..."
+                sudo dnf install -y "$paquete"
+            fi
+            ;;
+        "arch")
+            if ! paquete_instalado_pacman "$paquete"; then
+                echo "Instalando el paquete $paquete..."
+                sudo pacman -S --noconfirm "$paquete"
+            fi
+            ;;
+        *)
+            ;;
+    esac
+done
+
+
+
+
+CFG="/etc/timeshift/timeshift.json"
+DEFAULT="/etc/timeshift/default.json"
+
+# 0) Asegura config base
+if [[ ! -f "$CFG" ]]; then
+  if [[ -f "$DEFAULT" ]]; then
+    echo "[*] No existe $CFG. Creando desde $DEFAULT..."
+    sudo cp -a "$DEFAULT" "$CFG"
+  else
+    echo "[!] No existe $CFG ni $DEFAULT. Abre Timeshift una vez para generar config."
+    exit 1
+  fi
+fi
+
+# 1) Si no hay backups, crea uno
+LATEST_BK="$(ls -1t /etc/timeshift/timeshift.json.bak.* 2>/dev/null | head -n1 || true)"
+if [[ -z "${LATEST_BK}" ]]; then
+  TS="$(date +%Y%m%d-%H%M%S)"
+  LATEST_BK="/etc/timeshift/timeshift.json.bak.$TS"
+  echo "[*] No hay backups. Creando: $LATEST_BK"
+  sudo cp -a "$CFG" "$LATEST_BK"
+else
+  echo "[+] Latest backup: $LATEST_BK"
+fi
+
+# 2) Si el JSON actual está roto, restaura backup
+if ! sudo python3 -c 'import json; json.load(open("/etc/timeshift/timeshift.json","r",encoding="utf-8"))' 2>/dev/null; then
+  echo "[!] JSON roto, restaurando backup..."
+  sudo cp -a "$LATEST_BK" "$CFG"
+fi
+
+# 3) Aplica excludes homelab (incluye /home)
+sudo python3 - <<'PY'
+import json
+
+cfg_path = "/etc/timeshift/timeshift.json"
+with open(cfg_path, "r", encoding="utf-8") as f:
+    data = json.load(f)
+
+data["exclude"] = [
+    # pseudo FS
+    "/dev/**",
+    "/proc/**",
+    "/sys/**",
+    "/run/**",
+
+    # temporales/caches
+    "/tmp/**",
+    "/var/tmp/**",
+    "/var/cache/**",
+
+    # mounts externos (evita loops: smb/iscsi/usb)
+    "/mnt/**",
+    "/media/**",
+
+    # logs (si quieres guardarlos, quita esta línea)
+    "/var/log/**",
+
+    # homelab pesado (ajusta si quieres incluirlos)
+    "/var/lib/docker/**",
+    "/var/lib/containerd/**",
+    "/var/lib/libvirt/images/**",
+    "/var/lib/vz/**",
+    "/var/lib/lxc/**",
+    "/var/lib/incus/**",
+    "/srv/isos/**",
+    "/srv/images/**",
+
+    # tu repo/artefactos grandes
+    "/opt/4rji/**",
+]
+
+with open(cfg_path, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2, sort_keys=False)
+    f.write("\n")
+
+print("[+] exclude aplicado OK (homelab)")
+PY
+
+echo "[+] Listo. Revisa:"
+echo "    sudo python3 -c 'import json; json.load(open(\"$CFG\")); print(\"JSON OK\")'"
+echo "    sudo grep -n '\"exclude\"' -n $CFG | sed -n '1,140p'"

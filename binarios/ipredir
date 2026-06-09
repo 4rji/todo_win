@@ -1,0 +1,173 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_NAME="$(basename "$0")"
+TAG="$SCRIPT_NAME"
+
+usage() {
+cat <<EOF
+Usage:
+  ./$SCRIPT_NAME -o ORIGIN_IP -d DEST_IP [-p PORT] [-r DEST_PORT] [-P tcp|udp] [-a add|del]
+  ./$SCRIPT_NAME -o ORIGIN_IP          [-p PORT] [-r DEST_PORT] [-P tcp|udp] [-a add|del] -R
+  ./$SCRIPT_NAME -s
+
+Options:
+  -o  Original destination IP
+  -d  New destination IP
+  -p  Port to match (optional, if omitted ALL ports)
+  -r  Destination port (optional, defaults to -p value)
+  -P  Protocol (default: tcp)
+  -R  Use REDIRECT target (port rewrite for local traffic; ignores -d)
+  -a  Action: add | del (default: add)
+  -s  Show ALL existing NAT rules
+  -m  Show ONLY rules created by this script
+Notes:
+  -R (REDIRECT) must also be used when deleting that rule type.
+  Adds are idempotent: if the identical rule exists, it will not be duplicated.
+EOF
+}
+
+# Auto-sudo (but allow -s to work cleanly)
+if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
+  exec sudo -E bash "$0" "$@"
+fi
+
+ACTION="add"
+ORIGIN=""
+DEST=""
+PORT=""
+DEST_PORT=""
+PROTO="tcp"
+SHOW_ALL_NAT=0
+SHOW_ONLY_MINE=0
+TARGET="DNAT"
+
+while getopts ":a:o:d:p:r:P:smRh" opt; do
+  case "$opt" in
+    a) ACTION="$OPTARG" ;;
+    o) ORIGIN="$OPTARG" ;;
+    d) DEST="$OPTARG" ;;
+    p) PORT="$OPTARG" ;;
+    r) DEST_PORT="$OPTARG" ;;
+    P) PROTO="$OPTARG" ;;
+    s) SHOW_ALL_NAT=1 ;;
+    m) SHOW_ONLY_MINE=1 ;;
+    R) TARGET="REDIRECT" ;;
+    h) usage; exit 0 ;;
+    \?) echo "Unknown option: -$OPTARG"; usage; exit 2 ;;
+    :)  echo "Missing arg for -$OPTARG"; usage; exit 2 ;;
+  esac
+done
+
+show_rules() {
+  # nft-backend often hides comments in -S; iptables-save is more reliable
+  if ! iptables-save -t nat | grep -F -- "--comment $TAG" ; then
+    iptables -t nat -S OUTPUT | grep -F -- "--comment $TAG" || true
+  fi
+}
+
+show_all_nat_rules() {
+  iptables-save -t nat
+}
+
+# -s and -m work standalone
+if [[ "$SHOW_ALL_NAT" -eq 1 ]]; then
+  show_all_nat_rules
+  exit 0
+fi
+
+if [[ "$SHOW_ONLY_MINE" -eq 1 ]]; then
+  show_rules
+  exit 0
+fi
+
+[[ -n "$ORIGIN" ]] || { echo "Missing -o"; usage; exit 2; }
+
+# For REDIRECT, make the comment explicit by defaulting DEST to ORIGIN for display
+if [[ "$TARGET" == "REDIRECT" && -z "$DEST" ]]; then
+  DEST="$ORIGIN"
+fi
+
+COMMENT="$TAG o=$ORIGIN d=${DEST:-?} p=${PORT:-all}->${DEST_PORT:-same} proto=$PROTO target=$TARGET"
+
+to_destination() {
+  local dest_ip="$1"
+  local match_port="$2"
+  local dest_port="$3"
+
+  # If a destination port was not provided, reuse the match port when present
+  if [[ -z "$dest_port" && -n "$match_port" ]]; then
+    dest_port="$match_port"
+  fi
+
+  if [[ -n "$dest_port" ]]; then
+    echo "$dest_ip:$dest_port"
+  else
+    echo "$dest_ip"
+  fi
+}
+
+case "$ACTION" in
+  add)
+    if [[ "$TARGET" == "REDIRECT" ]]; then
+      [[ -n "$PORT" ]] || { echo "-R (REDIRECT) needs -p PORT"; usage; exit 2; }
+      local_to_port="${DEST_PORT:-$PORT}"
+      if iptables -t nat -C OUTPUT -d "$ORIGIN" -p "$PROTO" --dport "$PORT" \
+        -m comment --comment "$COMMENT" \
+        -j REDIRECT --to-ports "$local_to_port" 2>/dev/null; then
+        echo "Rule already present"
+        exit 0
+      fi
+      iptables -t nat -A OUTPUT -d "$ORIGIN" -p "$PROTO" --dport "$PORT" \
+        -m comment --comment "$COMMENT" \
+        -j REDIRECT --to-ports "$local_to_port"
+      exit 0
+    fi
+
+    [[ -n "$DEST" ]] || { echo "Missing -d"; usage; exit 2; }
+    if [[ -n "$PORT" ]]; then
+      if iptables -t nat -C OUTPUT -d "$ORIGIN" -p "$PROTO" --dport "$PORT" \
+        -m comment --comment "$COMMENT" \
+        -j DNAT --to-destination "$(to_destination "$DEST" "$PORT" "$DEST_PORT")" 2>/dev/null; then
+        echo "Rule already present"
+        exit 0
+      fi
+      iptables -t nat -A OUTPUT -d "$ORIGIN" -p "$PROTO" --dport "$PORT" \
+        -m comment --comment "$COMMENT" \
+        -j DNAT --to-destination "$(to_destination "$DEST" "$PORT" "$DEST_PORT")"
+    else
+      if iptables -t nat -C OUTPUT -d "$ORIGIN" -p "$PROTO" \
+        -m comment --comment "$COMMENT" \
+        -j DNAT --to-destination "$(to_destination "$DEST" "" "$DEST_PORT")" 2>/dev/null; then
+        echo "Rule already present"
+        exit 0
+      fi
+      iptables -t nat -A OUTPUT -d "$ORIGIN" -p "$PROTO" \
+        -m comment --comment "$COMMENT" \
+        -j DNAT --to-destination "$(to_destination "$DEST" "" "$DEST_PORT")"
+    fi
+    ;;
+  del)
+    if [[ "$TARGET" == "REDIRECT" ]]; then
+      [[ -n "$PORT" ]] || { echo "-R (REDIRECT) needs -p PORT"; usage; exit 2; }
+      local_to_port="${DEST_PORT:-$PORT}"
+      iptables -t nat -D OUTPUT -d "$ORIGIN" -p "$PROTO" --dport "$PORT" \
+        -m comment --comment "$COMMENT" \
+        -j REDIRECT --to-ports "$local_to_port" || true
+      exit 0
+    fi
+
+    [[ -n "$DEST" ]] || { echo "Missing -d"; usage; exit 2; }
+    if [[ -n "$PORT" ]]; then
+      iptables -t nat -D OUTPUT -d "$ORIGIN" -p "$PROTO" --dport "$PORT" \
+        -m comment --comment "$COMMENT" \
+        -j DNAT --to-destination "$(to_destination "$DEST" "$PORT" "$DEST_PORT")" || true
+    else
+      iptables -t nat -D OUTPUT -d "$ORIGIN" -p "$PROTO" \
+        -m comment --comment "$COMMENT" \
+        -j DNAT --to-destination "$(to_destination "$DEST" "" "$DEST_PORT")" || true
+    fi
+    ;;
+  *)
+    echo "Invalid action"; usage; exit 2 ;;
+esac

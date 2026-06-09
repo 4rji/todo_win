@@ -1,0 +1,13 @@
+LIST SCAN #1 @ 2026-05-02 16:41:12 (darwin) items=12
+  1) GitHub Desktop Helper [TCP] PID=26796 Src=usr User=havito Remote=140.82.114.25:443
+  2) NEIKEv2Provider [UDP] PID=26382 Src=sys User=havito Remote=89.187.180.40:500
+  3) PassepartoutTunnel [UDP] PID=17099 Src=usr User=havito Remote=*:61763
+  4) homed [UDP] PID=1540 Src=sys User=havito Remote=*:50870
+  5) launchd [UDP] PID=1 Src=sys User=root Remote=*:138
+  6) mDNSResponder [UDP] PID=502 Src=sys User=_mdnsresponder Remote=*:5353
+  7) netbiosd [UDP] PID=7108 Src=sys User=_netbios Remote=*:137
+  8) replicatord [UDP] PID=1477 Src=sys User=havito Remote=*:61352
+  9) ssh [TCP] PID=28887 Src=sys User=havito Remote=192.168.3.31:22
+  10) ssh [TCP] PID=32302 Src=sys User=havito Remote=10.0.4.24:22
+  11) ssh [TCP] PID=32883 Src=sys User=havito Remote=10.0.4.24:22
+  12) syslogd [UDP] PID=360 Src=sys User=root Remote=*:56640

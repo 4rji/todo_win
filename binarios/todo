@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+bin_dir="${TODO_BIN_DIR:-/opt/4rji/bin}"
+platform="$(uname -s)"
+arch="$(uname -m)"
+
+case "${platform}:${arch}" in
+    Linux:x86_64|Linux:amd64)
+        target="${bin_dir}/todo_amd"
+        ;;
+    Darwin:arm64|Darwin:aarch64)
+        target="${bin_dir}/todom"
+        ;;
+    *)
+        printf 'todo: sistema no soportado: %s %s\n' "$platform" "$arch" >&2
+        printf 'todo: soportado: Linux amd64/x86_64 y macOS arm64\n' >&2
+        exit 1
+        ;;
+esac
+
+if [[ ! -x "$target" ]]; then
+    printf 'todo: no se encontro el ejecutable: %s\n' "$target" >&2
+    exit 127
+fi
+
+exec "$target" "$@"

@@ -1,0 +1,505 @@
+#!/usr/bin/env python3
+import os
+
+# Texto con todas las funciones para añadir a .zshrc y .bashrc
+text = r"""
+
+#######************* INICIO  de BASHFUN   ********************########
+
+
+#to ignore close with command D
+setopt ignoreeof
+
+#nets para script nets 
+export AllowedIPs=192.168.44.0/24,192.168.222.0/24,192.168.18.0/24,10.0.16.0/24,192.168.99.0/24,192.168.88.0/24,10.0.4.0/24,192.168.8.0/24,192.168.55.0/24,192.168.3.0/24,192.168.5.0/24
+
+#Bindkeys
+#este acompleta cualquier comando con apretar espacio como: sudo !! - !102 - !?docker? 
+bindkey ' ' magic-space
+
+#Para abrir con el editor predeterminado
+#alias -s go='$EDITOR'   (se ejecuta main.go  y abre el archivo con el editor predeterminado sin poner nano o lo que sea)
+#alias -s json='sublime_text'
+#alias -s yaml='sublime_text'
+#alias -s png="open"
+
+
+#alias para neovim chat, para nixos, primero instalar nix-shell -p   neovim y luego clonar   ❯ git clone https://github.com/NvChad/starter ~/.config/nvim
+nv() {
+  nix-shell -p neovim --run "nvim $1"
+}
+
+mktem() {
+    case "$(uname -s)" in
+        Darwin)
+            ramdisk_path="/Volumes/RAMDisk"
+
+            if [ ! -d "$ramdisk_path" ]; then
+                echo "Montando RAMDisk..."
+
+                # Tamaño en MB
+                size_mb=1024
+
+                # hdiutil usa bloques de 512 bytes
+                sectors=$((size_mb * 1024 * 1024 / 512))
+
+                dev=$(hdiutil attach -nomount "ram://$sectors" | tr -d '[:space:]')
+
+                if [ -z "$dev" ]; then
+                    echo "Error: no se pudo crear el dispositivo RAMDisk" >&2
+                    return 1
+                fi
+
+                echo "Dispositivo creado: $dev"
+
+                diskutil eraseVolume APFS RAMDisk "$dev" >/dev/null
+
+                if [ ! -d "$ramdisk_path" ]; then
+                    echo "Error: RAMDisk no se montó en $ramdisk_path" >&2
+                    return 1
+                fi
+            fi
+
+            base="$ramdisk_path"
+            ;;
+
+        Linux)
+            base="/dev/shm"
+            ;;
+
+        *)
+            echo "Sistema no soportado: $(uname -s)" >&2
+            return 1
+            ;;
+    esac
+
+    if [ -n "$1" ]; then
+        new_dir=$(mktemp -d "$base/tmp.$1.XXXXXX")
+    else
+        new_dir=$(mktemp -d "$base/tmp.XXXXXX")
+    fi
+
+    if [ ! -d "$new_dir" ]; then
+        echo "Error: no se pudo crear el directorio temporal" >&2
+        return 1
+    fi
+
+    echo "Directorio creado en: $new_dir"
+    cd "$new_dir" || return 1
+    echo "Cambiado al directorio: $PWD"
+}
+    
+
+
+
+#Extraer puertos para expo
+function extractPorts(){
+    ports="$(cat $1 | grep -oP '\d{1,5}/open' | awk '{print $1}' FS='/' | xargs | tr ' ' ',')"
+    ip_address="$(cat $1 | grep -oP '\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}' | sort -u | head -n 1)"
+    echo -e "\n[*] Extracting information...\n" > extractPorts.tmp
+    echo -e "\t[*] IP Address: $ip_address"  >> extractPorts.tmp
+    echo -e "\t[*] Open ports: $ports\n"  >> extractPorts.tmp
+    echo $ports | tr -d '\n' | xclip -sel clip
+    echo -e "[*] Ports copied to clipboard\n"  >> extractPorts.tmp
+    cat extractPorts.tmp; rm extractPorts.tmp
+}
+
+
+
+#crea una carpeta y va a ella
+mkdirr() {
+    mkdir -p "$1"
+    cd "$1" || return
+}
+
+
+
+
+
+
+#para evitar que se cierre con controld D
+setopt ignoreeof
+
+
+#para abrir una .app en nixos
+function abrirapp {
+  nix-shell -p appimage-run --run "appimage-run $*"
+}
+
+
+
+#ssh_fzf es un nuevo binario go, para mac compilarlo de nuevo
+fzf_ssh_go() {
+    /opt/4rji/bin/ssh_fzf </dev/tty >/dev/tty 2>&1
+}
+
+zle -N fzf_ssh_go
+bindkey '^S' fzf_ssh_go
+
+
+
+#todo
+todo_todo() {
+        /opt/4rji/bin/todo </dev/tty >/dev/tty 2>&1
+}
+zle -N todo_todo 
+bindkey '^T' todo_todo
+
+#mann
+mann_mann() {
+        if [[ -n "$BUFFER" ]]; then
+                zle accept-line
+                return
+        fi
+        /opt/4rji/bin/mann </dev/tty >/dev/tty 2>&1
+}
+zle -N mann_mann
+bindkey '^[m' mann_mann
+
+
+
+function __fzf_history_search() {
+  local selected
+  selected=$(
+    # 1) saca listas sin números, cronológico
+    fc -l -n 1 |
+    # 2) pásalo a fzf con tu buffer como query inicial
+    fzf -x --tiebreak=index --toggle-sort=ctrl-r --query="$LBUFFER"
+  )
+  if [[ -n $selected ]]; then
+    LBUFFER="$selected"
+    RBUFFER=""
+  fi
+  zle reset-prompt
+}
+zle -N __fzf_history_search
+bindkey '^R' __fzf_history_search
+
+
+
+
+function fzf-lovely(){
+    if [ "$1" = "h" ]; then
+        fzf -m --reverse --preview-window down:20 --preview '[[ $(file --mime {}) =~ binary ]] &&
+                echo {} is a binary file ||
+                (bat --style=numbers --color=always {} ||
+                 highlight -O ansi -l {} ||
+                 coderay {} ||
+                 rougify {} ||
+                 cat {}) 2> /dev/null | head -500'
+    else
+        fzf -m --preview '[[ $(file --mime {}) =~ binary ]] &&
+                echo {} is a binary file ||
+                (bat --style=numbers --color=always {} ||
+                 highlight -O ansi -l {} ||
+                 coderay {} ||
+                 rougify {} ||
+                 cat {}) 2> /dev/null | head -500'
+    fi
+}
+
+function sshp() {
+    ssh -D 1080 -C -q -N "$@" &
+}
+
+
+
+function htp() {
+  pwd=$(pwd)
+  foldername=$(basename "$pwd")
+  foldername_with_extension="$foldername.md"
+  resultado=$("$HOME/.config/bin/bateria.sh")
+  ip=$(echo "$resultado" | grep -oE "\b([0-9]{1,3}\.){3}[0-9]{1,3}\b")
+  echo "Definiendo las siguientes variables:"
+  echo "export htf=\"$pwd/$foldername_with_extension\""
+  echo "export htcon=\"$pwd\""
+  echo "export ip=\"$ip\""
+}
+
+function rmk(){
+        scrub -p dod $1
+        shred -zun 10 -v $1
+}
+
+loop() {
+    echo "Enter the commands to execute in the loop. Type 'done' to finish."
+    
+    local commands=()
+    
+    while true; do
+        read "cmd?Command: "
+        if [[ "$cmd" == "done" ]]; then
+            break
+        fi
+        commands+=("$cmd")
+    done
+    
+    while true; do
+        for cmd in "${commands[@]}"; do
+            eval "$cmd"
+        done
+    done
+}
+
+
+
+# Cliente HTTP mínimo en zsh que hace GET vía TCP usando /dev/tcp, similar a wget -qO- pero sin TLS.
+#USO:
+# wgetf  http://192.168.44.27:8000/a.py | tee a.py 
+# wgetf  http://192.168.44.27:8000/a.py > a.py
+wgetf () {
+    bash -c '
+    rest="${1#*://}"
+    hp="${rest%%/*}"
+    path="/${rest#*/}"
+    h="$hp"; port=80
+    [[ "$hp" == *:* ]] && { h="${hp%%:*}"; port="${hp##*:}"; }
+
+    exec 3<>"/dev/tcp/$h/$port" || exit 1
+    printf "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n" "$path" "$hp" >&3
+
+    # skip headers (stop ONLY at CR line)
+    while IFS= read -r l <&3; do
+      [[ "$l" == $'\''\r'\'' ]] && break
+    done
+
+    cat <&3
+  ' _ "$1"
+}
+
+
+
+#Muestra el ultimo comando con colores con bat 
+function coll() {
+    # Obtener el último comando del historial excluyendo números de línea y espacios iniciales
+    local cmd=$(fc -ln -1 | sed 's/^[[:space:]]*//')
+
+    # Crear un archivo temporal para guardar el comando
+    local temp_file=$(mktemp)
+
+    # Escribir el comando en el archivo temporal
+    echo $cmd > "$temp_file"
+
+    # Ejecutar el comando y usar 'tee' para duplicar la salida y 'batcat' para visualizarla
+    eval $cmd | tee "$temp_file" | /bin/batcat --paging=never --pager=none --style=plain -l rb
+}
+
+#usa grc para mostrar color, instalar grc
+# grcc: extrae el último comando y lo pone prefijado con grc en la línea
+T(){
+  local last=$(fc -ln -1)
+  print -z -- "grc $last"
+}
+
+
+
+#limpia el archivo que genera sshmoni para ver las conexiones ssh y tcp de nc
+#mas bien limpia ls de lsof, generadas lsof -Pin, sin la n,  muestra dominios
+lsofmoni() {
+    if [ -z "$1" ]; then
+        echo "Usage: archivo <file>"
+        return 1
+    fi
+
+    if [ ! -f "$1" ]; then
+        echo "Error: File '$1' not found."
+        return 1
+    fi
+
+    awk '/ESTABLISHED/ || /Connection/' "$1" | sort | uniq | grep -vi "other"
+}
+
+
+#######************* INICIO  de ZSHCONFIG   ********************########
+
+# Fix the Java Problem
+#export _JAVA_AWT_WM_NONREPARENTING=1
+
+setopt histignorealldups sharehistory
+
+# Use emacs keybindings even if our EDITOR is set to vi
+bindkey -e
+
+
+zstyle ':completion:*:*:kill:*:processes' list-colors '=(#b) #([0-9]#)*=0=01;31'
+zstyle ':completion:*:kill:*' command 'ps -u $USER -o pid,%cpu,tty,cputime,cmd'
+
+
+
+bindkey "^[[H" beginning-of-line
+bindkey "^[[F" end-of-line
+bindkey "^[[3~" delete-char
+bindkey "^[[1;3C" forward-word
+bindkey "^[[1;3D" backward-word
+
+
+
+# Load completions
+autoload -Uz compinit && compinit
+
+# Keybindings
+bindkey -e
+bindkey '^p' history-search-backward
+bindkey '^n' history-search-forward
+bindkey '^[w' kill-region
+
+# History
+HISTSIZE=5000
+HISTFILE=~/.zsh_history
+SAVEHIST=$HISTSIZE
+HISTDUP=erase
+setopt appendhistory
+setopt sharehistory
+setopt hist_ignore_space
+setopt hist_ignore_all_dups
+setopt hist_save_no_dups
+setopt hist_ignore_dups
+setopt hist_find_no_dups
+
+# Completion styling
+zstyle ':completion:*' matcher-list 'm:{a-z}={A-Za-z}'
+zstyle ':completion:*' list-colors "${(s.:.)LS_COLORS}"
+zstyle ':completion:*' menu no
+zstyle ':fzf-tab:complete:cd:*' fzf-preview 'ls --color $realpath'
+#zstyle ':fzf-tab:complete:__zoxide_z:*' fzf-preview 'ls --color $realpath'
+
+
+# Shell integrations
+#eval "$(fzf --zsh)"
+#eval "$(zoxide init --cmd cd zsh)"
+
+
+#colores utiles
+
+gradient_text() {
+  local text="$1"
+  local start=(255 0 180)
+  local end=(0 200 255)
+  local len=${#text}
+
+  for ((i=0;i<len;i++)); do
+    r=$(( start[1] + (end[1]-start[1]) * i / (len-1) ))
+    g=$(( start[2] + (end[2]-start[2]) * i / (len-1) ))
+    b=$(( start[3] + (end[3]-start[3]) * i / (len-1) ))
+
+    char="${text[$((i+1))]}"
+    printf "\033[1;38;2;%d;%d;%dm%s" "$r" "$g" "$b" "$char"
+  done
+
+  printf "\033[0m"
+}
+
+gradient_shift() {
+  local text="$1"
+  local shift=$(( $(date +%s%N) / 10000000 % 255 ))
+  local len=${#text}
+
+  for ((i=0;i<len;i++)); do
+    r=$(( (i*20 + shift) % 255 ))
+    g=$(( (i*40 + shift) % 255 ))
+    b=$(( (i*60 + shift) % 255 ))
+
+    char="${text[$((i+1))]}"
+    printf "\033[1;38;2;%d;%d;%dm%s" "$r" "$g" "$b" "$char"
+  done
+
+  printf "\033[0m"
+}
+
+gradient_glow() {
+  local text="$1"
+
+  local colors=(
+    "255,100,200"
+    "200,120,255"
+    "150,150,255"
+  )
+
+  local out=""
+  local i=1
+
+  for ((c=1; c<=${#text}; c++)); do
+    local char="${text[$c]}"
+    local color="${colors[$i]}"
+    [[ -z "$color" ]] && color="${colors[-1]}"
+
+    out+="%F{$color}$char"
+    ((i++))
+  done
+
+  out+="%f"
+
+  p10k segment -t "$out"
+}
+
+
+
+    
+
+# --- setup fzf theme ---
+fg="#CBE0F0"
+bg="#011628"
+bg_highlight="#143652"
+purple="#B388FF"
+blue="#06BCE4"
+cyan="#2CF9ED"
+    
+
+export FZF_DEFAULT_OPTS="
+  --height 80% 
+  --border 
+  --preview-window=right:50% 
+  --reverse 
+  --info=inline 
+  --prompt='> ' 
+  --pointer='▶' 
+  --marker='✔' 
+  --color=fg:#CBE0F0,bg:#011628,hl:#B388FF,fg+:#CBE0F0,bg+:#143652,hl+:#B388FF,info:#06BCE4,prompt:#2CF9ED,pointer:#FF0055"
+
+
+
+export FZF_CTRL_T_OPTS="--preview 'bat -n --color=always --line-range :500 {}'"
+#para mac solo . no encontre en linux eza
+export FZF_ALT_C_OPTS="--preview 'eza --tree --color=always {} | head -200'"
+
+_fzf_comprun() {
+  local command=$1
+  shift
+
+  case "$command" in
+    cd)           fzf --preview 'eza --tree --color=always {} | head -200' "$@" ;;
+    export|unset) fzf --preview "eval 'echo $'{}"         "$@" ;;
+    ssh)          fzf --preview 'dig {}'                   "$@" ;;
+    *)            fzf --preview "bat -n --color=always --line-range :500 {}" "$@" ;;
+  esac
+}
+
+
+
+
+
+export PATH="/opt/homebrew/opt/ruby/bin:$PATH"
+alias amiga='source ~/.amigo/bin/activate'
+alias syncssh='cp ~/.ssh/config /Users/ozono/GitHub/dotfiles/config'
+
+
+
+
+"""
+
+# Función para agregar texto a un archivo
+def append_to_file(file_path, text):
+    os.makedirs(os.path.dirname(file_path), exist_ok=True)
+    with open(file_path, 'a+') as f:
+        f.write('\n\n# Added by Python script\n')
+        f.write(text)
+
+# Rutas de los archivos .zshrc y .bashrc
+zshrc_path = os.path.expanduser('~/.zshrc')
+
+
+# Agregar el texto a ambos archivos
+for file_path in [zshrc_path]:
+    append_to_file(file_path, text)
+
+print("[*] Functions and ZSHconfiguration added it to ~/.zshrc ")

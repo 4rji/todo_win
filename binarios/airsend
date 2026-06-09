@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+BIN_DIR="/opt/4rji/bin"
+
+case "$(uname -s)" in
+    Linux)
+        target="$BIN_DIR/airsend_amd"
+        ;;
+    Darwin)
+        target="$BIN_DIR/airsend_mac"
+        ;;
+    *)
+        echo "Sistema operativo no soportado: $(uname -s)" >&2
+        exit 1
+        ;;
+esac
+
+if [[ ! -x "$target" ]]; then
+    echo "No se encontro el ejecutable requerido: $target" >&2
+    exit 1
+fi
+
+exec "$target" "$@"
